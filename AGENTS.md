@@ -1,6 +1,6 @@
-> Regole comuni a tutti i progetti → `~/.claude/AGENTS.md`
+# AGENTS.md — Veeam Reporter
 
-# CLAUDE.md — Veeam Reporter
+> Regole comuni a tutti i progetti → `~/.claude/AGENTS.md`
 
 Sistema di monitoraggio distribuito per backup: agent su Veeam B&R, Proxmox Backup Server e Proxmox VE raccolgono metriche/risultati e li inviano a **Graylog** via syslog/GELF in JSON strutturato.
 **Non è:** una piattaforma con backend proprio (non ha DB/UI; dashboard e alert vivono in Graylog). Slegato da DA-Vul-can/DA-IPAM, nessun modulo condiviso.
