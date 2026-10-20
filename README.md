@@ -35,7 +35,7 @@ Veeam B&R / PBS Server
 - **Syslog TCP 4514:** Job backup, risultati task (VEEAM_JOB_RESULT, PBS_BACKUP_RESULT, PVE_BACKUP_RESULT)
 - **GELF UDP 8514:** Heartbeat e stato (VEEAM_SERVER_STATUS, VEEAM_SERVICE_STATUS, VEEAM_REPOSITORY_STATUS, VEEAM_DAILY_REPORT) – solo agent Veeam
 - **Frequenza:** Ogni 30 minuti (monitoraggio) + report giornaliero alle 07:00
-- **Versione:** 2.16.3
+- **Versione:** agente PBS 2.17.0 (`--prova`), PVE e Veeam 2.16.3
 
 ## Aggiornamento
 

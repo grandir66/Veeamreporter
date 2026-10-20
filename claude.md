@@ -18,7 +18,13 @@ Sistema di monitoraggio distribuito per backup: agent su Veeam B&R, Proxmox Back
 - **Agent Veeam** ([agents/veeam/VeeamBackupMonitor.ps1](agents/veeam/VeeamBackupMonitor.ps1)): PowerShell 5.1+ · modulo Veeam Backup & Replication · config `config.json`.
 - **Agent PBS** ([agents/pbs/pbs_monitor.py](agents/pbs/pbs_monitor.py)): Python 3.6+ · `requests`, `pyyaml` · config `/etc/backup-monitor/pbs-config.yaml`.
 - **Agent PVE** ([agents/pve/pve_monitor.py](agents/pve/pve_monitor.py)): Python 3.6+ · solo `pyyaml`, usa `pvesh` CLI nativo (no auth) · config `/etc/backup-monitor/pve-config.yaml`.
-- Versione corrente **2.16.3** · SemVer · campo `version` incluso in ogni messaggio.
+- Versioni: agente PBS **2.17.0**, PVE e Veeam **2.16.3** · SemVer · campo `version` incluso in ogni messaggio.
+- **Ogni modifica di un agente alza la sua `VERSION`** (2026-10-20): DA-Link installa un commit
+  fissato dal Manager e mostra «Aggiorna» solo quando la versione cambia. Il `deploy.sh` del
+  Manager rifiuta un commit il cui `VERSION` non è quello dichiarato.
+- `pbs_monitor.py --prova` (2.17.0): API del PBS e syslog; esce 2 o 3 se non vanno. È la prova
+  finale del comando unico di DA-Link: senza, il monitor esce sempre 0 (ogni errore va nel log).
+  Prove: `python -m pytest tests` (servono `requests`, `pyyaml`, `openssl`).
 
 **Trappole:** syslog UDP non garantisce delivery (scelto per performance/semplicità) · tutti i timestamp in **UTC ISO 8601** · PVE usa `pvesh` locale quindi va eseguito *sul nodo* PVE.
 

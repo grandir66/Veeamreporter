@@ -22,7 +22,7 @@ import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "2.16.3"
+VERSION = "2.17.0"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
@@ -100,7 +100,8 @@ class PBSClient:
             url,
             params=params,
             headers={"Authorization": self.auth_header},
-            verify=self.verify_ssl
+            verify=self.verify_ssl,
+            timeout=30
         )
         response.raise_for_status()
         return response.json().get("data", {})
@@ -316,12 +317,46 @@ def collect_daily_report(pbs: PBSClient, syslog: SyslogSender, client: Dict,
         logger.error(f"Errore generazione report giornaliero: {e}")
 
 
+def prova(pbs: PBSClient, syslog_cfg: Dict, config_path: str) -> int:
+    """La prova finale dell'installazione (DA-Link, comando unico, 20/10/2026).
+
+    Le raccolte scrivono gli errori nel log e continuano: il programma esce sempre 0, anche con
+    il token sbagliato o il syslog irraggiungibile. Questa prova invece dice di no: esce 2 se
+    l'API del PBS non risponde o rifiuta il token, 3 se il syslog non si apre, 0 se va tutto.
+    Non manda niente al syslog (apre e chiude la connessione).
+    """
+    try:
+        pbs.get_server_status()
+    except requests.HTTPError as e:
+        codice = e.response.status_code if e.response is not None else "?"
+        print(f"✗ API del PBS: rifiutata (HTTP {codice}): controlla utente e token in "
+              f"{config_path}")
+        return 2
+    except Exception as e:
+        print(f"✗ API del PBS: non risponde ({type(e).__name__})")
+        return 2
+    print("✓ API del PBS: risponde col token di sola lettura")
+    server, porta = syslog_cfg["server"], int(syslog_cfg["port"])
+    if str(syslog_cfg.get("protocol", "tcp")).lower() != "tcp":
+        print(f"! syslog {server}:{porta} in UDP: la consegna non si può provare")
+        return 0
+    try:
+        socket.create_connection((server, porta), timeout=10).close()
+    except OSError as e:
+        print(f"✗ syslog {server}:{porta} non raggiungibile ({type(e).__name__})")
+        return 3
+    print(f"✓ syslog {server}:{porta} raggiungibile")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description="PBS Backup Monitor - Syslog sender")
     parser.add_argument("-c", "--config", default="/etc/backup-monitor/pbs-config.yaml",
                         help="Path al file di configurazione")
     parser.add_argument("--test", action="store_true", help="Modalita test (stampa syslog)")
     parser.add_argument("--daily-report", action="store_true", help="Invia report giornaliero")
+    parser.add_argument("--prova", action="store_true",
+                        help="Prova API del PBS e syslog; esce 2 o 3 se non vanno (DA-Link)")
     args = parser.parse_args()
 
     # Carica configurazione
@@ -348,6 +383,9 @@ def main():
         facility=syslog_cfg.get("facility", "local0"),
         protocol=syslog_cfg.get("protocol", "tcp")
     )
+
+    if args.prova:
+        sys.exit(prova(pbs, syslog_cfg, args.config))
 
     client = config["client"]
     lookback = pbs_cfg.get("lookback_hours", 24)
