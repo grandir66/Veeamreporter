@@ -10,6 +10,7 @@ Raccoglie:
 
 import argparse
 import json
+import re
 import logging
 import socket
 import sys
@@ -22,7 +23,7 @@ import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "2.18.0"
+VERSION = "2.19.0"
 
 #: Lavori del PBS che hanno un esito proprio (uno per esecuzione pianificata). I «verify» e «prune»
 #: per singolo snapshot sono centinaia al giorno e i loro esiti stanno già nel lavoro che li lancia.
@@ -127,6 +128,27 @@ class PBSClient:
     def get_datastore_status(self, name: str) -> Dict:
         """Stato di un datastore"""
         return self._get(f"admin/datastore/{name}/status")
+
+    def get_task_errors(self, upid: str, massimo: int = 8) -> List[str]:
+        """Le righe d'errore e d'avviso del registro di un task (Riccardo 09/12/2026:
+        «si vede solo un errore, non cosa significa; quei dati servono per il debug umano»).
+        Senza ripieghi muti: se il registro non si legge lo si dice nella riga."""
+        try:
+            righe = self._get(f"nodes/localhost/tasks/{requests.utils.quote(upid, safe='')}/log",
+                              {"limit": 5000})
+        except Exception as e:  # noqa: BLE001 - l'evento parte comunque, col motivo
+            return [f"registro del task non leggibile: {e}"]
+        chiave = re.compile(r"(?i)\b(error|errors|warning|failed|fail|corrupt|missing|unable|denied)\b")
+        visti, out = set(), []
+        for r in righe or []:
+            t = str(r.get("t", "")).strip()
+            if not t or "(0 errors)" in t or not chiave.search(t) or t in visti:
+                continue
+            visti.add(t)
+            out.append(t[:400])
+            if len(out) >= massimo:
+                break
+        return out
 
     def get_tasks(self, since: datetime = None, limit: int = 500) -> List[Dict]:
         """Lista task recenti"""
@@ -267,6 +289,8 @@ def collect_backup_tasks(pbs: PBSClient, syslog: SyslogSender, client: Dict,
                 "result_message": task_status,
                 "user": task.get("user", ""),
             }
+            if status != "success" and task.get("upid"):
+                data["errori"] = pbs.get_task_errors(task["upid"])
 
             syslog.send("PBS_BACKUP_RESULT", data, client, test_mode)
 
