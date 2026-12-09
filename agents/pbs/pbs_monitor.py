@@ -22,7 +22,17 @@ import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "2.17.0"
+VERSION = "2.18.0"
+
+#: Lavori del PBS che hanno un esito proprio (uno per esecuzione pianificata). I «verify» e «prune»
+#: per singolo snapshot sono centinaia al giorno e i loro esiti stanno già nel lavoro che li lancia.
+TIPI_LAVORO = {
+    "verificationjob": "verify",
+    "prunejob": "prune",
+    "garbage_collection": "gc",
+    "syncjob": "sync",
+    "tape-backup-job": "tape",
+}
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
@@ -208,7 +218,7 @@ def collect_backup_tasks(pbs: PBSClient, syslog: SyslogSender, client: Dict,
         # Filtra solo task di backup completati
         backup_tasks = [
             t for t in tasks
-            if t.get("worker_type", "").startswith("backup")
+            if (t.get("worker_type", "").startswith("backup") or t.get("worker_type") in TIPI_LAVORO)
             and t.get("endtime")
         ]
 
@@ -235,8 +245,16 @@ def collect_backup_tasks(pbs: PBSClient, syslog: SyslogSender, client: Dict,
             elif "ct/" in worker_id.lower():
                 object_type = "ct"
 
+            tipo_lavoro = TIPI_LAVORO.get(task.get("worker_type", ""), "backup")
+            if tipo_lavoro == "backup":
+                job_name = f"{backup_id or worker_id} ({datastore})" if datastore else backup_id
+            else:
+                # worker_id: «store:job-id» per i lavori pianificati, «store» per la pulizia
+                job_name = f"{tipo_lavoro} {worker_id}"
             data = {
                 "status": status,
+                "job_name": job_name,
+                "job_type": tipo_lavoro,
                 "task_id": task.get("upid", ""),
                 "worker_type": task.get("worker_type", ""),
                 "datastore": datastore,
