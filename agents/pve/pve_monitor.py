@@ -18,13 +18,43 @@ import socket
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import yaml
 
-VERSION = "2.16.3"
+VERSION = "2.16.4"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
+
+
+def esito_task_vzdump(task: Dict[str, Any]) -> Optional[tuple]:
+    """Esito di un task vzdump dall'elenco ``/nodes/<nodo>/tasks``.
+
+    Restituisce ``(stato, testo)`` con stato ``success``/``warning``/``failed``, oppure ``None`` se
+    il task è ancora in corso.
+
+    L'elenco dei task di Proxmox NON ha il campo ``exitstatus`` (c'è solo in
+    ``/tasks/<upid>/status``): l'esito sta in ``status`` — ``OK``, ``WARNINGS: n`` o il testo
+    dell'errore. Leggendo ``exitstatus`` ogni backup usciva «warning», riuscito o fallito, e il
+    rapporto giornaliero, che teneva solo ``status == "stopped"``, contava zero lavori. Stessa
+    funzione di ProxReporter (``pve_monitor.py``, 05/10/2026): se cambia una, cambia l'altra.
+    """
+    testo = str(task.get("exitstatus") or "").strip()
+    if not testo:
+        stato = str(task.get("status") or "").strip()
+        if stato.lower() in ("", "running", "stopped"):
+            # In corso (niente fine) oppure fine senza esito leggibile.
+            if not task.get("endtime") or stato.lower() == "running":
+                return None
+            return "warning", stato
+        testo = stato
+    if testo == "OK":
+        return "success", testo
+    if testo.upper().startswith("WARNINGS"):
+        return "warning", testo
+    # Ogni altro esito finale di Proxmox è il testo di un errore
+    # («job errors», «unable to ...», «interrupted by signal»).
+    return "failed", testo
 
 
 class SyslogSender:
@@ -268,9 +298,8 @@ def collect_backup_results(node: str, syslog: SyslogSender, client: Dict,
         tasks = pvesh_get(f"/nodes/{node}/tasks", typefilter="vzdump", since=str(since),
                           limit="500", source="all")
 
-        # Filtra task completati (status può essere "stopped", "job errors", o altri stati di completamento)
-        # Escludi solo task ancora in esecuzione ("running")
-        completed = [t for t in tasks if t.get("status") != "running"]
+        # Solo i task finiti: quelli in corso non hanno ancora un esito
+        completed = [t for t in tasks if esito_task_vzdump(t) is not None]
         logger.info(f"Trovati {len(completed)} task vzdump completati (su {len(tasks)} totali)")
 
         # Raggruppa task per job (task che iniziano nello stesso momento con lo stesso utente sono probabilmente dello stesso job)
@@ -283,15 +312,7 @@ def collect_backup_results(node: str, syslog: SyslogSender, client: Dict,
             vmid = task.get("id", "")
             upid = task.get("upid", "")
             user = task.get("user", "")
-            exitstatus = task.get("exitstatus", "")
-            
-            # Determina status
-            if exitstatus == "OK":
-                status = "success"
-            elif "error" in exitstatus.lower():
-                status = "failed"
-            else:
-                status = "warning"
+            status, exitstatus = esito_task_vzdump(task)
             
             # Prova a ottenere informazioni sulla VM/CT
             vm_name = f"VM-{vmid}"
@@ -479,7 +500,7 @@ def get_backup_task_info(node: str, vmid: str, lookback_days: int = 7) -> Dict:
         # Il matching preciso richiederebbe di parsare i log di ogni task
         
         # Cerca nei task completati
-        completed = [t for t in tasks if t.get("status") != "running"]
+        completed = [t for t in tasks if esito_task_vzdump(t) is not None]
         
         # Prova a ottenere informazioni dal log del task più recente
         # Nota: questo è un approccio semplificato, potrebbe non essere preciso
@@ -506,15 +527,7 @@ def get_backup_task_info(node: str, vmid: str, lookback_days: int = 7) -> Dict:
                         starttime = task.get("starttime", 0)
                         endtime = task.get("endtime", 0)
                         duration = endtime - starttime if endtime and starttime else 0
-                        exitstatus = task.get("exitstatus", "")
-                        
-                        # Determina status
-                        if exitstatus == "OK":
-                            status = "success"
-                        elif "error" in str(exitstatus).lower() or "failed" in str(task.get("status", "")).lower():
-                            status = "failed"
-                        else:
-                            status = "warning"
+                        status, _ = esito_task_vzdump(task)
                         
                         return {
                             "backup_status": status,
@@ -1191,7 +1204,7 @@ def collect_daily_report(node: str, syslog: SyslogSender, client: Dict,
         tasks = pvesh_get(f"/nodes/{node}/tasks", typefilter="vzdump", since=str(since),
                           limit="500", source="all")
 
-        completed = [t for t in tasks if t.get("status") == "stopped"]
+        completed = [t for t in tasks if esito_task_vzdump(t) is not None]
 
         # Raggruppa per job (come nella funzione collect_backup_results)
         jobs_dict = {}
@@ -1203,14 +1216,7 @@ def collect_daily_report(node: str, syslog: SyslogSender, client: Dict,
             vmid = task.get("id", "")
             upid = task.get("upid", "")
             user = task.get("user", "")
-            exitstatus = task.get("exitstatus", "")
-            
-            if exitstatus == "OK":
-                status = "success"
-            elif "error" in exitstatus.lower():
-                status = "failed"
-            else:
-                status = "warning"
+            status, exitstatus = esito_task_vzdump(task)
             
             # Prova a ottenere nome VM
             vm_name = f"VM-{vmid}"
