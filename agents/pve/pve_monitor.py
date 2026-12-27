@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
-VERSION = "2.16.4"
+VERSION = "2.17.0"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
@@ -547,6 +547,7 @@ def get_backup_task_info(node: str, vmid: str, lookback_days: int = 7) -> Dict:
 
 # Cache globali per evitare chiamate API ripetute
 _storage_content_cache: Dict[str, List] = {}
+_storage_illeggibili: set = set()
 _vzdump_tasks_cache: Dict[str, List] = {}
 _cluster_resources_cache: List = None
 
@@ -555,6 +556,7 @@ def clear_caches():
     """Resetta tutte le cache globali"""
     global _storage_content_cache, _vzdump_tasks_cache, _cluster_resources_cache
     _storage_content_cache = {}
+    _storage_illeggibili.clear()
     _vzdump_tasks_cache = {}
     _cluster_resources_cache = None
     logger.debug("Cache globali resettate")
@@ -568,8 +570,9 @@ def get_storage_content_cached(node: str, storage: str) -> List:
             _storage_content_cache[cache_key] = pvesh_get(f"/nodes/{node}/storage/{storage}/content")
             logger.debug(f"Cache storage {cache_key}: {len(_storage_content_cache[cache_key])} elementi")
         except Exception as e:
-            logger.debug(f"Errore lettura storage {storage}: {e}")
+            logger.warning(f"Errore lettura storage {storage} su {node}: {e}")
             _storage_content_cache[cache_key] = []
+            _storage_illeggibili.add(cache_key)
     return _storage_content_cache[cache_key]
 
 
@@ -635,10 +638,11 @@ def get_latest_backup_info(node: str, storage: str, vmid: str, vm_type: str) -> 
                 verify_state = ""
             
             # Se verificato ok o se il backup esiste, consideriamo success
-            if verify_state == "ok" or backup_time > 0:
-                backup_status = "success"
-            elif verify_state == "failed":
+            # Prima il fallimento: una data ce l'ha ogni backup, anche quello che la verifica dà per guasto
+            if verify_state == "failed":
                 backup_status = "failed"
+            elif verify_state == "ok" or backup_time > 0:
+                backup_status = "success"
             else:
                 backup_status = "unknown"
             
@@ -656,6 +660,80 @@ def get_latest_backup_info(node: str, storage: str, vmid: str, vm_type: str) -> 
     return {}
 
 
+def _acceso(job: Dict) -> bool:
+    """Proxmox scrive `enabled` 0/1; dal file di configurazione arriva come testo."""
+    return str(job.get("enabled", 1)).strip().lower() not in ("0", "false", "no")
+
+
+def _ultimo_backup(node: str, vm_node: str, storage: str, vmid: str, vm_type: str) -> Dict:
+    """L'ultimo backup visto da questo nodo; se qui non c'è, dal nodo della VM (storage locali)."""
+    trovato = get_latest_backup_info(node, storage, vmid, vm_type)
+    if not trovato and vm_node and vm_node != node:
+        trovato = get_latest_backup_info(vm_node, storage, vmid, vm_type)
+    letti = {f"{n}:{storage}" for n in (node, vm_node) if n}
+    if not trovato and letti & _storage_illeggibili:
+        return {"backup_status": "unreadable"}
+    return trovato
+
+
+def _ore_fra_due_giri(schedule: str) -> int:
+    """Il buco più lungo, in ore, fra due giri di una pianificazione Proxmox (calendario alla systemd).
+
+    «sat 02:00» → 7 giorni, «mon..fri 21:00» → 3 (da venerdì a lunedì), «*-*-1 03:00» → un mese,
+    «21:00» → 1. Serve a non dare per mancato il backup di un lavoro settimanale."""
+    nomi = {"minutely": 1, "hourly": 1, "daily": 1, "weekly": 7, "monthly": 31, "quarterly": 92,
+            "semiannually": 184, "semi-annually": 184, "yearly": 366, "annually": 366}
+    settimana = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+    parole = str(schedule or "").lower().split()
+    for parola in parole:
+        if parola in nomi:
+            return nomi[parola] * 24
+        if "-" in parola and ":" not in parola and parola != "*-*-*":
+            return (31 if parola.rsplit("-", 1)[0] in ("*-*", "*") else 366) * 24
+    giorni = set()
+    for parola in parole:
+        for pezzo in parola.split(","):
+            estremi = [e[:3] for e in pezzo.split("..")]
+            if all(e in settimana for e in estremi):
+                primo, ultimo = settimana.index(estremi[0]), settimana.index(estremi[-1])
+                giorni.update((primo + i) % 7 for i in range((ultimo - primo) % 7 + 1))
+    if not giorni:
+        return 24
+    ordinati = sorted(giorni)
+    return max((dopo - prima) % 7 or 7 for prima, dopo in zip(ordinati, ordinati[1:] + ordinati[:1])) * 24
+
+
+# Un giro lungo o in ritardo non è ancora un backup mancato
+MARGINE_ORE = 12
+
+
+def _segna_backup_recenti(vm_list: List[Dict], schedule: str, lookback_hours: int) -> None:
+    """Su ogni VM del lavoro: ``backup_recent`` True, False (manca) o None (storage non letto)."""
+    ore = max(lookback_hours, _ore_fra_due_giri(schedule) + MARGINE_ORE)
+    limite = datetime.now(timezone.utc) - timedelta(hours=ore)
+    for vm in vm_list:
+        if vm.get("backup_status") == "unreadable":
+            vm["backup_recent"] = None
+            continue
+        try:
+            fatto = datetime.fromisoformat(str(vm.get("backup_date")).replace("Z", "+00:00"))
+            vm["backup_recent"] = fatto >= limite
+        except ValueError:
+            vm["backup_recent"] = False
+
+
+def _stato_lavoro(enabled: bool, vms: List[Dict]) -> str:
+    """Lo stato di un lavoro pianificato viene dalle sue VM, non dal fatto che sia abilitato."""
+    if not enabled:
+        return "warning"
+    if any(vm.get("backup_recent") and vm.get("backup_status") == "failed" for vm in vms):
+        return "failed"
+    mancanti = sum(1 for vm in vms if vm.get("backup_recent") is False)
+    if vms and mancanti == len(vms):
+        return "failed"
+    return "warning" if mancanti or any(vm.get("backup_recent") is None for vm in vms) else "success"
+
+
 def get_backup_task_info(node: str, vmid: str, storage: str, lookback_days: int = 7) -> Dict:
     """Ottiene informazioni sul task di backup più recente per una VM.
     
@@ -669,10 +747,10 @@ def get_backup_task_info(node: str, vmid: str, storage: str, lookback_days: int 
 
 
 def collect_backup_jobs(node: str, syslog: SyslogSender, client: Dict, test_mode: bool, lookback_hours: int = 24):
-    """Raccoglie informazioni sui job di backup che hanno eseguito backup nel periodo di lookback.
-    
-    NOTA: Invia solo job con VM che hanno backup_date nel periodo di lookback.
-    Non invia job che non hanno eseguito backup recentemente.
+    """Un messaggio per ogni lavoro di backup pianificato, con tutte le sue VM.
+
+    Chi non ha un backup recente (rispetto alla pianificazione) porta ``backup_recent: false`` e sta in
+    ``vms_without_backup``; lo stato del lavoro viene da lì.
     """
     logger.info("Raccolta job di backup eseguiti...")
     
@@ -969,7 +1047,7 @@ def collect_backup_jobs(node: str, syslog: SyslogSender, client: Dict, test_mode
                     
                     # Aggiungi informazioni sul backup dal repository PBS
                     if job_storage and vm_data.get("type") != "unknown":
-                        backup_info = get_latest_backup_info(node, job_storage, vmid, vm_data.get("type", "qemu"))
+                        backup_info = _ultimo_backup(node, vm_data.get("node"), job_storage, vmid, vm_data.get("type", "qemu"))
                         if backup_info:
                             vm_data.update(backup_info)
                         
@@ -980,33 +1058,25 @@ def collect_backup_jobs(node: str, syslog: SyslogSender, client: Dict, test_mode
                     
                     vm_list.append(vm_data)
                 
-                # Filtra solo VM che hanno backup_date nel periodo di lookback
-                cutoff_time = datetime.now(timezone.utc) - timedelta(hours=lookback_hours)
-                vms_with_recent_backup = []
-                for vm in vm_list:
-                    backup_date_str = vm.get("backup_date")
-                    if backup_date_str:
-                        try:
-                            # Parse ISO 8601 date
-                            backup_dt = datetime.fromisoformat(backup_date_str.replace("Z", "+00:00"))
-                            if backup_dt >= cutoff_time:
-                                vms_with_recent_backup.append(vm)
-                        except:
-                            pass
-                
-                # Invia solo se ci sono VM con backup recente
-                if vms_with_recent_backup:
+                # Tutte le VM del lavoro, segnando chi non ha un backup recente: prima si inviavano solo
+                # quelle col backup, e un lavoro in cui non ne riusciva nessuno non mandava niente
+                schedule = job.get("schedule") or f"{job.get('dow', '')} {job.get('starttime', '')}".strip()
+                enabled = _acceso(job)
+                _segna_backup_recenti(vm_list, schedule, lookback_hours)
+
+                # Un lavoro spento si riporta solo se ha girato da poco
+                if enabled or any(vm.get("backup_recent") for vm in vm_list):
                     backup_jobs.append({
                         "job_id": job_id,
                         "nodes": job.get("nodes", node),
                         "storage": job.get("storage", "unknown"),
-                        "schedule": job.get("schedule", ""),
-                        "enabled": job.get("enabled", True) if "enabled" in job else True,
+                        "schedule": schedule,
+                        "enabled": enabled,
                         "mode": job.get("mode", "snapshot"),
                         "compress": job.get("compress", ""),
                         "all": job.get("all", False),
-                        "vms": vms_with_recent_backup,
-                        "vm_count": len(vms_with_recent_backup)
+                        "vms": vm_list,
+                        "vm_count": len(vm_list)
                     })
             except Exception as e:
                 logger.debug(f"Errore elaborazione job {job_id}: {e}")
@@ -1018,13 +1088,9 @@ def collect_backup_jobs(node: str, syslog: SyslogSender, client: Dict, test_mode
     
     # Invia un messaggio per ogni job di backup (TCP supporta messaggi grandi)
     for job in backup_jobs:
-        if job.get("enabled", True):
-            status = "success"
-        else:
-            status = "warning"
-        
+        vms = job.get("vms", [])
         data = {
-            "status": status,
+            "status": _stato_lavoro(job.get("enabled", True), vms),
             "job_id": job.get("job_id", ""),
             "nodes": job.get("nodes", ""),
             "storage": job.get("storage", ""),
@@ -1034,7 +1100,8 @@ def collect_backup_jobs(node: str, syslog: SyslogSender, client: Dict, test_mode
             "compress": job.get("compress", ""),
             "all": job.get("all", False),
             "vm_count": job.get("vm_count", 0),
-            "vms": job.get("vms", [])
+            "vms_without_backup": [vm.get("vmid") for vm in vms if vm.get("backup_recent") is False],
+            "vms": vms
         }
         
         syslog.send("PVE_BACKUP_JOB", data, client, test_mode)

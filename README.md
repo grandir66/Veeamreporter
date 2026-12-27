@@ -655,11 +655,14 @@ Informazioni sui job di backup schedulati e le VM/CT che vengono backuppate. Inv
 | `compress`                   | Compressione utilizzata                 |
 | `all`                        | Se il job backuppa tutte le VM (true/false) |
 | `vm_count`                   | Numero VM/CT nel job (0 se all=true)  |
-| `vms`                        | Array dettaglio VM/CT backuppate       |
+| `vms_without_backup`         | VMID senza un backup recente rispetto alla pianificazione |
+| `vms`                        | Array dettaglio di tutte le VM/CT del job |
 | `vms[].vmid`                 | ID della VM/CT                         |
 | `vms[].name`                  | Nome della VM/CT                       |
 | `vms[].type`                  | Tipo (`qemu` o `lxc`)                  |
 | `vms[].node`                 | Nodo PVE su cui risiede la VM/CT      |
+| `vms[].backup_recent`        | `true`, `false` (manca), `null` (storage non letto) |
+| `vms[].backup_status`        | `success`, `failed` (verifica fallita), `unreadable` |
 
 **Nota:** Il protocollo predefinito è TCP per supportare messaggi grandi (molte VM). UDP ha un limite di ~8KB.
 

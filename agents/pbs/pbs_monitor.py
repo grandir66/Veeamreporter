@@ -23,7 +23,7 @@ import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "2.19.0"
+VERSION = "2.19.1"
 
 #: Lavori del PBS che hanno un esito proprio (uno per esecuzione pianificata). I «verify» e «prune»
 #: per singolo snapshot sono centinaia al giorno e i loro esiti stanno già nel lavoro che li lancia.
@@ -252,7 +252,7 @@ def collect_backup_tasks(pbs: PBSClient, syslog: SyslogSender, client: Dict,
             duration = endtime - starttime if endtime and starttime else 0
 
             task_status = task.get("status", "")
-            status = "success" if task_status == "OK" else "failed" if "error" in task_status.lower() else "warning"
+            status = esito_task(task_status)
 
             # Parse worker_id per estrarre datastore e backup-id
             worker_id = task.get("worker_id", "")
@@ -298,6 +298,17 @@ def collect_backup_tasks(pbs: PBSClient, syslog: SyslogSender, client: Dict,
         logger.error(f"Errore raccolta task: {e}")
 
 
+def esito_task(testo: str) -> str:
+    """L'esito di un task del PBS: «OK», «WARNINGS: n», o il testo dell'errore.
+
+    Il testo dell'errore non contiene per forza «error» («connection timed out»): cercare quella
+    parola dava «warning» a un backup fallito."""
+    testo = (testo or "").strip()
+    if testo.upper() == "OK":
+        return "success"
+    return "warning" if testo.upper().startswith("WARNINGS") else "failed"
+
+
 def collect_daily_report(pbs: PBSClient, syslog: SyslogSender, client: Dict,
                          lookback_hours: int, test_mode: bool):
     """Genera report giornaliero con riepilogo di tutti i task"""
@@ -320,7 +331,7 @@ def collect_daily_report(pbs: PBSClient, syslog: SyslogSender, client: Dict,
             duration = endtime - starttime if endtime and starttime else 0
 
             task_status = task.get("status", "")
-            status = "success" if task_status == "OK" else "failed" if "error" in task_status.lower() else "warning"
+            status = esito_task(task_status)
 
             worker_id = task.get("worker_id", "")
             parts = worker_id.split(":") if ":" in worker_id else [worker_id]
